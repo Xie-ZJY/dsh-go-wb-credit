@@ -1,0 +1,114 @@
+name: verify
+
+# 什么时候跑：推到 main、对 main 的 PR、手动点一下。
+# 改个 README 不触发，省得每次都烧一遍额度。
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+      - '.gitignore'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 连推几次时取消上一次还在跑的。
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 取代码
+        uses: actions/checkout@v4
+
+      - name: 装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 仓库自检（清单 / 面板 / 凭据 / 绝对路径 / 可加载）
+        run: node .github/verify.mjs --verbose
+
+      - name: 语法校验
+        run: node --check plugin/lib/index.js
+
+      - name: 确认凭据文件没被提交
+        run: |
+          if git ls-files | grep -qE '(^|/)(secrets\.json|credentials\.json|\.env)$'; then
+            echo "::error::凭据文件被提交进仓库了"
+            git ls-files | grep -E '(^|/)(secrets\.json|credentials\.json|\.env)$'
+            exit 1
+          fi
+          echo "OK：没有凭据文件"
+
+      - name: 插件能否被 dsh 识别（结构探针）
+        run: |
+          node -e "
+          const p = require('./plugin/package.json');
+          const g = p.dshGo || {};
+          const panels = (g.contributes && g.contributes.panels) || [];
+          console.log('name:', p.name, '| version:', p.version, '| panels:', panels.length);
+          if (!p.name || !p.version) process.exit(1);
+          if (panels.length === 0) process.exit(1);
+          if (!p.dsh || !p.dsh.bundle || !p.dsh.bundle.patch) process.exit(1);
+          "
+
+  # main 验证通过后，把「GitHub 给不了的东西」挂到滚动 release「latest」。
+  # 整包不用自己打：每个 release 页脚 GitHub 都会自动附
+  # 「Source code (zip)」「Source code (tar.gz)」，内容和仓库一致。
+  release:
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 只打 GitHub 不提供的部分
+        run: |
+          set -e
+          mkdir -p dist
+          # ① 只要插件的小包（几 KB）。zip 内保留 plugin/ 这一层：
+          #    解压后 cp -r plugin ~/.dsh/dsh-go/plugins/local-wb-credit
+          zip -qr dist/plugin-only.zip plugin
+          # ② 构建标记，记录这次包对应哪个 commit
+          printf 'commit %s\nbuilt  %s\n' "${{ github.sha }}" "$(date -u +%FT%TZ)" > dist/BUILD.txt
+          # ③ 校验和，方便离线核对
+          cd dist && sha256sum plugin-only.zip > SHA256SUMS.txt
+          ls -lh
+
+      - name: 覆盖 release「latest」
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: 最新构建
+          body: |
+            由 commit ${{ github.sha }} 自动打包。
+
+            | 文件 | 是什么 |
+            |---|---|
+            | `Source code (zip / tar.gz)` | GitHub 自动附的整包，含全部源码——一般下这个 |
+            | `plugin-only.zip` | 只要 `plugin/` 目录（几 KB），已经有 dsh-go 环境时用它 |
+            | `BUILD.txt` | 这次包对应的 commit 与构建时间 |
+            | `SHA256SUMS.txt` | 上述 zip 的校验和 |
+
+            安装方法见 README。源码里没有任何账号凭据，token 从本机既有的 workbuddy 登录态读取。
+          files: |
+            dist/plugin-only.zip
+            dist/BUILD.txt
+            dist/SHA256SUMS.txt
+          make_latest: true
+          prerelease: false
+          overwrite_files: true
